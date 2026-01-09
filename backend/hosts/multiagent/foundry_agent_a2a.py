@@ -33,7 +33,10 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Iterable, Literal
 import httpx
 from dotenv import load_dotenv
-from openai import AsyncAzureOpenAI
+
+# Azure AI Projects SDK for agent management (Responses/Conversations API)
+from azure.ai.projects import AIProjectClient
+from azure.ai.projects.models import PromptAgentDefinition, Tool, FunctionTool
 
 # OpenTelemetry for distributed tracing and monitoring
 from opentelemetry import trace
@@ -258,9 +261,13 @@ class FoundryHostAgent2:
         self.cards: Dict[str, AgentCard] = {}
         self.agents: str = ''
         self.session_contexts: Dict[str, SessionContext] = {}
-        self.threads: Dict[str, str] = {}
+        self.threads: Dict[str, str] = {}  # Maps context_id -> conversation_id
+        self.conversations: Dict[str, str] = {}  # Maps context_id -> conversation_id (new pattern)
         self.default_contextId = str(uuid.uuid4())
         self._agent_tasks: Dict[str, Optional[Task]] = {}
+        
+        # Initialize the AIProjectClient for Responses API and agent management
+        self._init_project_client()
         
         self.enable_task_evaluation = enable_task_evaluation
         self._active_conversations: Dict[str, str] = {}
@@ -319,6 +326,36 @@ class FoundryHostAgent2:
         else:
             log_debug(f"📋 Agent registry will be created at: {registry_path}")
         return registry_path
+
+    def _init_project_client(self):
+        """Initialize AIProjectClient and get OpenAI client for Responses and Conversations API.
+        
+        This method initializes:
+        1. project_client (AIProjectClient): Used for agent management (create_version, etc.)
+        2. openai_client: Obtained from project_client.get_openai_client() for Responses API
+        
+        Using get_openai_client() ensures proper authentication and endpoint configuration.
+        """
+        try:
+            # Initialize AIProjectClient for agent management
+            # The project client uses the full project endpoint
+            self.project_client = AIProjectClient(
+                endpoint=self.endpoint,
+                credential=self.credential,
+            )
+            
+            log_debug(f"✅ Initialized AIProjectClient with endpoint: {self.endpoint}")
+            
+            # Get OpenAI client from the project client
+            # This ensures proper authentication and endpoint configuration
+            self.openai_client = self.project_client.get_openai_client()
+            
+            log_debug(f"✅ Obtained OpenAI client from AIProjectClient")
+            
+        except Exception as e:
+            print(f"❌ Error initializing SDK clients: {e}")
+            self.openai_client = None
+            self.project_client = None
 
     def _load_agent_registry(self) -> List[Dict[str, Any]]:
         """Load agent registry from JSON file."""
@@ -668,53 +705,65 @@ class FoundryHostAgent2:
         )
 
     async def _http_list_messages(self, thread_id: str, limit: int = None) -> List[Dict[str, Any]]:
-        """List messages in a thread via HTTP API"""
+        """List messages in a conversation using the Conversations API (replaces legacy threads messages).
+        
+        Retrieves conversation items which include messages and other content.
+        """
         try:
-            headers = await self._get_auth_headers()
-            endpoint = os.environ["AZURE_AI_FOUNDRY_PROJECT_ENDPOINT"]
-            api_url = f"{endpoint}/threads/{thread_id}/messages"
+            log_foundry_debug(f"_http_list_messages ENTRY - thread_id: {thread_id}, limit: {limit}")
             
-            params = {"api-version": "2025-05-15-preview"}
-            if limit:
-                params["limit"] = str(limit)
+            if self.openai_client is None:
+                raise Exception("OpenAI SDK client not initialized")
             
-            async with httpx.AsyncClient() as client:
-                response = await client.get(
-                    api_url,
-                    headers=headers,
-                    params=params,
-                    timeout=30.0
-                )
-                
-                if response.status_code == 200:
-                    data = response.json()
-                    # Return messages in reverse order (most recent first)
-                    messages = data.get("data", [])
-                    return list(reversed(messages))
-                elif response.status_code == 401:
-                    log_foundry_debug(f"🔄 Authentication failed (401), clearing cached token")
-                    self._clear_cached_token()
-                    log_foundry_debug(f"❌ Failed to list messages: {response.status_code} - {response.text}")
-                    return []
-                else:
-                    log_foundry_debug(f"❌ Failed to list messages: {response.status_code} - {response.text}")
-                    return []
+            # List conversation items using the SDK (sync client, run in thread)
+            items_response = await asyncio.to_thread(
+                self.openai_client.conversations.items.list,
+                conversation_id=thread_id,
+                limit=limit if limit else 100
+            )
+            
+            # Convert conversation items to legacy message format
+            messages = []
+            for item in items_response.data if hasattr(items_response, 'data') else items_response:
+                if hasattr(item, 'type') and item.type == 'message':
+                    # Extract content from the item
+                    content_text = ""
+                    if hasattr(item, 'content') and item.content:
+                        if isinstance(item.content, list):
+                            for content_item in item.content:
+                                if hasattr(content_item, 'text'):
+                                    content_text += content_item.text
+                                elif hasattr(content_item, 'type') and content_item.type == 'text':
+                                    content_text += getattr(content_item, 'text', '')
+                        elif isinstance(item.content, str):
+                            content_text = item.content
+                    
+                    messages.append({
+                        "id": getattr(item, 'id', ''),
+                        "role": getattr(item, 'role', 'user'),
+                        "content": [{"type": "text", "text": {"value": content_text}}],
+                        "created_at": getattr(item, 'created_at', 0)
+                    })
+            
+            # Return messages in reverse order (most recent first)
+            log_foundry_debug(f"Retrieved {len(messages)} messages from conversation")
+            return list(reversed(messages))
+            
         except Exception as e:
             log_foundry_debug(f"❌ Exception in _http_list_messages: {e}")
             return []
 
     async def _http_create_run(self, thread_id: str, agent_id: str, session_context: Optional[SessionContext] = None) -> Dict[str, Any]:
-        """Create a run via HTTP API"""
+        """Create a response using the Responses API (replaces legacy runs API).
+        
+        Uses the new Responses API pattern which replaces threads/runs.
+        The agent is referenced by name and version in the extra_body.
+        """
         try:
             log_foundry_debug(f"_http_create_run ENTRY - thread_id: {thread_id}, agent_id: {agent_id}")
             
-            log_foundry_debug(f"Getting auth headers...")
-            headers = await self._get_auth_headers()
-            log_foundry_debug(f"Auth headers obtained successfully")
-            
-            endpoint = os.environ["AZURE_AI_FOUNDRY_PROJECT_ENDPOINT"]
-            api_url = f"{endpoint}/threads/{thread_id}/runs"
-            log_foundry_debug(f"API URL: {api_url}")
+            if self.openai_client is None:
+                raise Exception("OpenAI SDK client not initialized")
             
             # Determine parallel_tool_calls and instructions based on agent mode
             agent_mode = session_context.agent_mode if session_context else False
@@ -724,31 +773,41 @@ class FoundryHostAgent2:
             # Get instructions based on agent mode
             instructions = self.root_instruction('foundry-host-agent', agent_mode)
             
-            payload = {
-                "assistant_id": agent_id,  # Note: Azure AI Foundry uses 'assistant_id'
-                "parallel_tool_calls": parallel_tool_calls,
-                "instructions": instructions  # Override instructions based on agent mode
-            }
-            log_foundry_debug(f"Payload: {payload}")
+            # Get agent name from stored agent info (defaults to 'foundry-host-agent')
+            agent_name = self.agent.get('name', 'foundry-host-agent') if self.agent else 'foundry-host-agent'
+            agent_version = self.agent.get('version', '1') if self.agent else '1'
             
-            log_foundry_debug(f"Creating HTTP client and making POST request...")
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    api_url,
-                    headers=headers,
-                    json=payload,
-                    params={"api-version": "2025-05-15-preview"},
-                    timeout=30.0
+            log_foundry_debug(f"Creating response with agent: {agent_name} v{agent_version}")
+            
+            # Create response using the SDK Responses API (sync client, run in thread)
+            # The conversation parameter links to the conversation (replaces thread)
+            response = await asyncio.to_thread(
+                lambda: self.openai_client.responses.create(
+                    input="",  # Empty input as the message is already in the conversation
+                    parallel_tool_calls=parallel_tool_calls,
+                    extra_body={
+                        "agent": {
+                            "type": "agent_reference",
+                            "name": agent_name,
+                            "version": agent_version
+                        },
+                        "conversation": thread_id  # Link to the conversation
+                    }
                 )
-                log_foundry_debug(f"POST request completed - status: {response.status_code}")
-                
-                if response.status_code == 200 or response.status_code == 201:
-                    run_data = response.json()
-                    log_foundry_debug(f"Run creation successful - returning data: {run_data}")
-                    return run_data
-                else:
-                    log_foundry_debug(f"❌ Failed to create run: {response.status_code} - {response.text}")
-                    raise Exception(f"Failed to create run: {response.status_code} - {response.text}")
+            )
+            
+            # Convert SDK response to dict format for backward compatibility
+            run_data = {
+                "id": response.id,
+                "status": response.status if hasattr(response, 'status') else "completed",
+                "output": response.output if hasattr(response, 'output') else [],
+                "thread_id": thread_id,
+                "assistant_id": agent_id
+            }
+            
+            log_foundry_debug(f"Response creation successful - returning data: {run_data}")
+            return run_data
+            
         except Exception as e:
             log_foundry_debug(f"❌ Exception in _http_create_run: {e}")
             import traceback
@@ -756,31 +815,59 @@ class FoundryHostAgent2:
             raise
 
     async def _http_get_run(self, thread_id: str, run_id: str) -> Dict[str, Any]:
-        """Get run status via HTTP API"""
+        """Get response status using the Responses API (replaces legacy runs polling).
+        
+        Uses the SDK to retrieve the current status of a response.
+        In the Responses API, the status is immediately available in the response object.
+        """
         try:
             log_foundry_debug(f"_http_get_run ENTRY - thread_id: {thread_id}, run_id: {run_id}")
             
-            headers = await self._get_auth_headers()
-            endpoint = os.environ["AZURE_AI_FOUNDRY_PROJECT_ENDPOINT"]
-            api_url = f"{endpoint}/threads/{thread_id}/runs/{run_id}"
-            log_foundry_debug(f"GET request to: {api_url}")
+            if self.openai_client is None:
+                raise Exception("OpenAI SDK client not initialized")
             
-            async with httpx.AsyncClient() as client:
-                response = await client.get(
-                    api_url,
-                    headers=headers,
-                    params={"api-version": "2025-05-15-preview"},
-                    timeout=30.0
-                )
-                log_foundry_debug(f"GET response status: {response.status_code}")
-                
-                if response.status_code == 200:
-                    run_data = response.json()
-                    log_foundry_debug(f"Run status retrieved - status: {run_data.get('status', 'unknown')}")
-                    return run_data
-                else:
-                    log_foundry_debug(f"❌ Failed to get run: {response.status_code} - {response.text}")
-                    raise Exception(f"Failed to get run: {response.status_code} - {response.text}")
+            # Retrieve response using the SDK (sync client, run in thread)
+            response = await asyncio.to_thread(
+                self.openai_client.responses.retrieve,
+                run_id
+            )
+            
+            log_foundry_debug(f"Response retrieved - status: {getattr(response, 'status', 'unknown')}")
+            
+            # Convert SDK response to dict format for backward compatibility
+            run_data = {
+                "id": response.id,
+                "status": response.status if hasattr(response, 'status') else "completed",
+                "output": response.output if hasattr(response, 'output') else [],
+                "thread_id": thread_id
+            }
+            
+            # Check for required_action (tool calls) in output
+            if hasattr(response, 'output') and response.output:
+                for item in response.output:
+                    if hasattr(item, 'type') and item.type == 'function_call':
+                        run_data["status"] = "requires_action"
+                        run_data["required_action"] = {
+                            "type": "submit_tool_outputs",
+                            "submit_tool_outputs": {
+                                "tool_calls": [
+                                    {
+                                        "id": item.call_id if hasattr(item, 'call_id') else item.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": item.name,
+                                            "arguments": item.arguments
+                                        }
+                                    }
+                                    for item in response.output if hasattr(item, 'type') and item.type == 'function_call'
+                                ]
+                            }
+                        }
+                        break
+            
+            log_foundry_debug(f"Run status retrieved - status: {run_data.get('status', 'unknown')}")
+            return run_data
+            
         except Exception as e:
             log_foundry_debug(f"❌ Exception in _http_get_run: {e}")
             import traceback
@@ -788,30 +875,61 @@ class FoundryHostAgent2:
             raise
 
     async def _http_submit_tool_outputs(self, thread_id: str, run_id: str, tool_outputs: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Submit tool outputs via HTTP API"""
+        """Submit tool outputs using the Responses API (replaces legacy submit_tool_outputs).
+        
+        In the Responses API pattern, tool outputs are submitted by creating a new response
+        with function_call_output items and using previous_response_id for continuity.
+        """
         try:
-            headers = await self._get_auth_headers()
-            endpoint = os.environ["AZURE_AI_FOUNDRY_PROJECT_ENDPOINT"]
-            api_url = f"{endpoint}/threads/{thread_id}/runs/{run_id}/submit_tool_outputs"
+            log_foundry_debug(f"_http_submit_tool_outputs ENTRY - thread_id: {thread_id}, run_id: {run_id}")
             
-            payload = {
-                "tool_outputs": tool_outputs
+            if self.openai_client is None:
+                raise Exception("OpenAI SDK client not initialized")
+            
+            # Convert tool_outputs to function_call_output format for Responses API
+            # Old format: [{"tool_call_id": "...", "output": "..."}]
+            # New format: [{"type": "function_call_output", "call_id": "...", "output": "..."}]
+            function_outputs = []
+            for tool_output in tool_outputs:
+                function_outputs.append({
+                    "type": "function_call_output",
+                    "call_id": tool_output.get("tool_call_id"),
+                    "output": tool_output.get("output", "")
+                })
+            
+            log_foundry_debug(f"Submitting {len(function_outputs)} function outputs")
+            
+            # Get agent name from stored agent info
+            agent_name = self.agent.get('name', 'foundry-host-agent') if self.agent else 'foundry-host-agent'
+            agent_version = self.agent.get('version', '1') if self.agent else '1'
+            
+            # Create a new response with the function outputs, linking to previous response (sync client, run in thread)
+            response = await asyncio.to_thread(
+                lambda: self.openai_client.responses.create(
+                    input=function_outputs,  # Function outputs as input
+                    previous_response_id=run_id,  # Link to the previous response that requested tool calls
+                    extra_body={
+                        "agent": {
+                            "type": "agent_reference",
+                            "name": agent_name,
+                            "version": agent_version
+                        },
+                        "conversation": thread_id
+                    }
+                )
+            )
+            
+            # Convert SDK response to dict format for backward compatibility
+            run_data = {
+                "id": response.id,
+                "status": response.status if hasattr(response, 'status') else "completed",
+                "output": response.output if hasattr(response, 'output') else [],
+                "thread_id": thread_id
             }
             
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    api_url,
-                    headers=headers,
-                    json=payload,
-                    params={"api-version": "2025-05-15-preview"},
-                    timeout=30.0
-                )
-                
-                if response.status_code == 200:
-                    return response.json()
-                else:
-                    log_foundry_debug(f"❌ Failed to submit tool outputs: {response.status_code} - {response.text}")
-                    raise Exception(f"Failed to submit tool outputs: {response.status_code} - {response.text}")
+            log_foundry_debug(f"Tool outputs submitted successfully - new response: {response.id}")
+            return run_data
+            
         except Exception as e:
             log_foundry_debug(f"❌ Exception in _http_submit_tool_outputs: {e}")
             raise
@@ -870,6 +988,11 @@ class FoundryHostAgent2:
             asyncio.create_task(self._update_agent_instructions())
 
     async def create_agent(self) -> Dict[str, Any]:
+        """Create or retrieve the host agent using the Foundry SDK.
+        
+        Uses the new agents.create_version SDK method with PromptAgentDefinition
+        instead of the legacy HTTP POST to /assistants endpoint.
+        """
         if self.agent:
             log_foundry_debug(f"Agent already exists, reusing agent ID: {self.agent.get('id', 'unknown')}")
             return self.agent
@@ -884,22 +1007,9 @@ class FoundryHostAgent2:
         if not os.environ.get("AZURE_AI_AGENT_MODEL_DEPLOYMENT_NAME"):
             raise ValueError("AZURE_AI_AGENT_MODEL_DEPLOYMENT_NAME environment variable is required")
         
-        # Use the correct Azure AI Foundry API endpoint format
-        endpoint = os.environ["AZURE_AI_FOUNDRY_PROJECT_ENDPOINT"]
-        
-        # The endpoint should be in format: {base_url}/api/projects/{project-name}
-        # We need to use the assistants API endpoint: {endpoint}/assistants
-        if "/api/projects/" in endpoint:
-            # Use the full project endpoint + assistants path
-            api_url = f"{endpoint}/assistants"
-            log_foundry_debug(f"Using assistants API URL: {api_url}")
-        else:
-            print(f"❌ ERROR: Invalid endpoint format. Expected format with /api/projects/")
-            raise ValueError(f"Invalid endpoint format: {endpoint}")
-        
         try:
-            # Get authentication headers
-            headers = await self._get_auth_headers()
+            if self.project_client is None:
+                raise Exception("AIProjectClient not initialized")
             
             model_name = os.environ["AZURE_AI_AGENT_MODEL_DEPLOYMENT_NAME"]
             instructions = self.root_instruction('foundry-host-agent')
@@ -911,41 +1021,33 @@ class FoundryHostAgent2:
             print(f"  - instructions length: {len(instructions)}")
             print(f"  - tools count: {len(tools)}")
             
-            # Prepare the request payload
-            payload = {
+            # Create agent using the SDK with PromptAgentDefinition
+            # This replaces the HTTP POST to /assistants endpoint
+            agent_definition = PromptAgentDefinition(
+                model=model_name,
+                instructions=instructions,
+                tools=tools,
+            )
+            
+            # Create a new agent version using the SDK
+            created_agent = self.project_client.agents.create_version(
+                agent_name="foundry-host-agent",
+                definition=agent_definition,
+                description="Host agent for multi-agent orchestration",
+            )
+            
+            # Store agent info in dict format for backward compatibility
+            self.agent = {
+                "id": created_agent.id,
+                "name": created_agent.name,
+                "version": str(created_agent.version) if hasattr(created_agent, 'version') else "1",
                 "model": model_name,
-                "name": "foundry-host-agent",
                 "instructions": instructions,
-                "tools": tools
             }
             
-            # Make the HTTP request to create the assistant
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    api_url,
-                    headers=headers,
-                    json=payload,
-                    params={"api-version": "2025-05-15-preview"},
-                    timeout=30.0
-                )
-                
-                log_foundry_debug(f"API Response Status: {response.status_code}")
-                
-                if response.status_code == 200 or response.status_code == 201:
-                    self.agent = response.json()
-                    log_foundry_debug(f"✅ Agent created successfully! ID: {self.agent['id']}")
-                    logger.info(f"Created Foundry Host agent: {self.agent['id']}")
-                    return self.agent
-                elif response.status_code == 401:
-                    log_foundry_debug(f"🔄 Authentication failed (401), clearing cached token")
-                    self._clear_cached_token()
-                    log_foundry_debug(f"❌ API request failed with status {response.status_code}")
-                    log_foundry_debug(f"❌ Response text: {response.text}")
-                    raise Exception(f"Failed to create agent (authentication failed): {response.status_code} - {response.text}")
-                else:
-                    log_foundry_debug(f"❌ API request failed with status {response.status_code}")
-                    log_foundry_debug(f"❌ Response text: {response.text}")
-                    raise Exception(f"Failed to create agent: {response.status_code} - {response.text}")
+            log_foundry_debug(f"✅ Agent created successfully! ID: {self.agent['id']}, Name: {self.agent['name']}, Version: {self.agent['version']}")
+            logger.info(f"Created Foundry Host agent: {self.agent['id']}")
+            return self.agent
             
         except Exception as e:
             log_foundry_debug(f"❌ Exception in create_agent(): {type(e).__name__}: {e}")
@@ -955,7 +1057,10 @@ class FoundryHostAgent2:
             raise
 
     async def _update_agent_instructions(self):
-        """Update the agent's instructions with the current agent list"""
+        """Update the agent's instructions with the current agent list.
+        
+        Uses the SDK to create a new version of the agent with updated instructions.
+        """
         if not self.agent:
             print(f"⚠️ No agent exists to update")
             return
@@ -963,67 +1068,75 @@ class FoundryHostAgent2:
         try:
             print(f"🔄 Updating agent instructions with {len(self.cards)} registered agents...")
             
-            headers = await self._get_auth_headers()
-            endpoint = os.environ["AZURE_AI_FOUNDRY_PROJECT_ENDPOINT"]
-            agent_id = self.agent['id']
-            api_url = f"{endpoint}/assistants/{agent_id}"
+            if self.project_client is None:
+                raise Exception("AIProjectClient not initialized")
             
             # Get updated instructions with current agent list
             updated_instructions = self.root_instruction('foundry-host-agent')
+            model_name = os.environ.get("AZURE_AI_AGENT_MODEL_DEPLOYMENT_NAME", "gpt-4o")
+            tools = self._get_tools()
             
-            # Prepare the update payload
-            payload = {
-                "instructions": updated_instructions
+            # Create a new version of the agent with updated instructions
+            agent_definition = PromptAgentDefinition(
+                model=model_name,
+                instructions=updated_instructions,
+                tools=tools,
+            )
+            
+            # Update by creating a new version
+            updated_agent = self.project_client.agents.create_version(
+                agent_name=self.agent.get('name', 'foundry-host-agent'),
+                definition=agent_definition,
+                description="Host agent for multi-agent orchestration (updated)",
+            )
+            
+            # Update stored agent info
+            self.agent = {
+                "id": updated_agent.id,
+                "name": updated_agent.name,
+                "version": str(updated_agent.version) if hasattr(updated_agent, 'version') else "1",
+                "model": model_name,
+                "instructions": updated_instructions,
             }
             
-            # Make the HTTP request to update the assistant
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    api_url,
-                    headers=headers,
-                    json=payload,
-                    params={"api-version": "2025-05-15-preview"},
-                    timeout=30.0
-                )
-                
-                if response.status_code == 200:
-                    print(f"✅ Agent instructions updated successfully!")
-                    print(f"   Agent now knows about: {', '.join(self.cards.keys())}")
-                else:
-                    print(f"❌ Failed to update agent instructions: {response.status_code} - {response.text}")
+            print(f"✅ Agent instructions updated successfully!")
+            print(f"   Agent now knows about: {', '.join(self.cards.keys())}")
+            print(f"   New version: {self.agent.get('version', 'unknown')}")
                     
         except Exception as e:
             print(f"❌ Error updating agent instructions: {e}")
             # Don't fail the registration if instruction update fails
             pass
 
-    def _get_tools(self) -> List[Dict[str, Any]]:
+    def _get_tools(self) -> list[Tool]:
         """Define Azure AI Foundry function tools for agent coordination."""
-        return [
-            {
-                "type": "function",
-                "function": {
-                    "name": "list_remote_agents",
-                    "description": "List the available remote agents you can use to delegate the task.",
-                    "parameters": {"type": "object", "properties": {}},
-                },
+        list_remote_agents_tool = FunctionTool(
+            name="list_remote_agents",
+            parameters={
+                "type": "object",
+                "properties": {}
             },
-            {
-                "type": "function",
-                "function": {
-                    "name": "send_message",
-                    "description": "Send a message to a remote agent.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "agent_name": {"type": "string", "description": "The name of the agent to send the task to."},
-                            "message": {"type": "string", "description": "The message to send to the agent."},
-                        },
-                        "required": ["agent_name", "message"],
+            description="List the available remote agents you can use to delegate the task."
+        )
+        send_message_tool = FunctionTool(
+            name="send_message",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "agent_name": {
+                        "type": "string",
+                        "description": "The name of the agent to send the task to.",
                     },
+                    "message": {
+                        "type": "string",
+                        "description": "The message to send to the agent.",
+                    },                    
                 },
+                "required": ["agent_name", "message"]
             },
-        ]
+            description="Send a message to a remote agent."
+        )        
+        return [list_remote_agents_tool,send_message_tool]
 
     def root_instruction(self, current_agent: str, agent_mode: bool = False) -> str:
         """
@@ -2325,50 +2438,36 @@ Analyze the plan and determine the next step. If you need information that isn't
         return self.session_contexts[context_id]
 
     async def create_thread(self, context_id: str) -> Dict[str, Any]:
+        """Create a new conversation (replaces legacy threads API).
+        
+        Uses the new Conversations API which replaces the deprecated threads pattern.
+        Conversations store the message history and can be used with the Responses API.
+        """
         if context_id in self.threads:
-            # Return thread info instead of thread object
-            log_foundry_debug(f"Thread already exists for context {context_id}, returning existing ID: {self.threads[context_id]}")
+            # Return thread/conversation info instead of creating new
+            log_foundry_debug(f"Conversation already exists for context {context_id}, returning existing ID: {self.threads[context_id]}")
             return {"id": self.threads[context_id]}
         
-        log_foundry_debug(f"Creating new thread for context {context_id}")
+        log_foundry_debug(f"Creating new conversation for context {context_id}")
         
         try:
-            log_foundry_debug(f"Getting authentication headers...")
-            # Get authentication headers
-            headers = await self._get_auth_headers()
-            log_foundry_debug(f"Auth headers obtained successfully")
+            if self.openai_client is None:
+                raise Exception("OpenAI SDK client not initialized")
             
-            # Get the API URL for threads
-            endpoint = os.environ["AZURE_AI_FOUNDRY_PROJECT_ENDPOINT"]
-            api_url = f"{endpoint}/threads"
-            log_foundry_debug(f"Thread creation API URL: {api_url}")
+            # Create conversation using the SDK (replaces HTTP POST to /threads)
+            # Conversations API uses 'items' instead of 'messages'
+            # Note: SDK client is synchronous, so we run in thread
+            conversation = await asyncio.to_thread(self.openai_client.conversations.create)
             
-            log_foundry_debug(f"Making POST request to create thread...")
-            # Create thread via HTTP API
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    api_url,
-                    headers=headers,
-                    json={},  # Empty body for thread creation
-                    params={"api-version": "2025-05-15-preview"},
-                    timeout=30.0
-                )
-                
-                log_foundry_debug(f"Thread creation response status: {response.status_code}")
-                
-                if response.status_code == 200 or response.status_code == 201:
-                    thread_data = response.json()
-                    thread_id = thread_data["id"]
-                    log_foundry_debug(f"✅ Thread created successfully! ID: {thread_id}")
-                    
-                    # Store the thread ID
-                    self.threads[context_id] = thread_id
-                    
-                    return thread_data
-                else:
-                    log_foundry_debug(f"❌ Thread creation failed with status {response.status_code}")
-                    log_foundry_debug(f"❌ Response text: {response.text}")
-                    raise Exception(f"Failed to create thread: {response.status_code} - {response.text}")
+            conversation_id = conversation.id
+            log_foundry_debug(f"✅ Conversation created successfully! ID: {conversation_id}")
+            
+            # Store the conversation ID (using threads dict for backward compatibility)
+            self.threads[context_id] = conversation_id
+            self.conversations[context_id] = conversation_id
+            
+            # Return dict format for backward compatibility
+            return {"id": conversation_id}
                     
         except Exception as e:
             log_foundry_debug(f"❌ Exception in create_thread(): {type(e).__name__}: {e}")
@@ -2377,54 +2476,43 @@ Analyze the plan and determine the next step. If you need information that isn't
             raise
 
     async def send_message_to_thread(self, thread_id: str, content: str, role: str = "user") -> Dict[str, Any]:
+        """Add a message to a conversation (replaces legacy thread messages API).
+        
+        Uses the new Conversations API with items pattern instead of the deprecated
+        threads/messages HTTP API.
+        """
         log_foundry_debug(f"send_message_to_thread ENTRY - thread_id: {thread_id}, role: {role}")
         log_foundry_debug(f"Message content length: {len(content)} chars")
         
         try:
-            log_foundry_debug(f"Getting auth headers...")
-            # Get authentication headers
-            headers = await self._get_auth_headers()
-            log_foundry_debug(f"Auth headers obtained successfully")
+            if self.openai_client is None:
+                raise Exception("OpenAI SDK client not initialized")
             
-            # Get the API URL for messages
-            endpoint = os.environ["AZURE_AI_FOUNDRY_PROJECT_ENDPOINT"]
-            api_url = f"{endpoint}/threads/{thread_id}/messages"
-            log_foundry_debug(f"Message API URL: {api_url}")
-            
-            # Prepare message payload
-            payload = {
+            # Create the message item for the conversation
+            # Conversations API uses 'items' list with type 'message'
+            message_item = {
+                "type": "message",
                 "role": role,
                 "content": content
             }
-            log_foundry_debug(f"Message payload prepared")
             
-            log_foundry_debug(f"Making POST request to send message...")
-            # Send message via HTTP API
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    api_url,
-                    headers=headers,
-                    json=payload,
-                    params={"api-version": "2025-05-15-preview"},
-                    timeout=30.0
+            # Add item to conversation using SDK (sync client, run in thread)
+            # Note: the API uses 'items' (list), not 'item' (single)
+            result = await asyncio.to_thread(
+                lambda: self.openai_client.conversations.items.create(
+                    conversation_id=thread_id,
+                    items=[message_item]
                 )
-                
-                log_foundry_debug(f"Message creation response status: {response.status_code}")
-                
-                if response.status_code == 200 or response.status_code == 201:
-                    message_data = response.json()
-                    log_foundry_debug(f"✅ Message sent successfully! ID: {message_data.get('id', 'N/A')}")
-                    return message_data
-                elif response.status_code == 401:
-                    log_foundry_debug(f"🔄 Authentication failed (401), clearing cached token")
-                    self._clear_cached_token()
-                    log_foundry_debug(f"❌ Message creation failed with status {response.status_code}")
-                    log_foundry_debug(f"❌ Response text: {response.text}")
-                    raise Exception(f"Failed to send message (authentication failed): {response.status_code} - {response.text}")
-                else:
-                    log_foundry_debug(f"❌ Message creation failed with status {response.status_code}")
-                    log_foundry_debug(f"❌ Response text: {response.text}")
-                    raise Exception(f"Failed to send message: {response.status_code} - {response.text}")
+            )
+            
+            log_foundry_debug(f"✅ Message sent successfully! ID: {getattr(result, 'id', 'N/A')}")
+            
+            # Return dict format for backward compatibility
+            return {
+                "id": getattr(result, 'id', None),
+                "role": role,
+                "content": content
+            }
                     
         except Exception as e:
             log_foundry_debug(f"❌ Exception in send_message_to_thread(): {type(e).__name__}: {e}")
@@ -4838,7 +4926,6 @@ IMPORTANT: Do NOT call any tools (send_message, list_remote_agents). All necessa
                     # Poll for completion
                     max_iterations = 30
                     poll_iteration = 0
-                    import asyncio
                     while run['status'] in ['queued', 'in_progress']:
                         poll_iteration += 1
                         if poll_iteration > max_iterations:
@@ -5004,7 +5091,7 @@ IMPORTANT: Do NOT call any tools (send_message, list_remote_agents). All necessa
                 elif run["status"] == "requires_action":
                     await self._emit_status_event("AI requires tools - executing actions", context_id)
                 
-                import asyncio; await asyncio.sleep(1)
+                await asyncio.sleep(1)
                 log_foundry_debug(f"About to get run status for iteration {iterations} (FIRST PATH)")
                 run = await self._http_get_run(thread_id, run["id"])
                 log_foundry_debug(f"Got run status: {run['status']} (iteration {iterations}) (FIRST PATH)")
@@ -5380,7 +5467,7 @@ IMPORTANT: Do NOT call any tools (send_message, list_remote_agents). All necessa
                 iterations += 1
                 log_foundry_debug(f"Polling iteration {iterations}, current status: {run['status']}")
                 
-                import asyncio; await asyncio.sleep(1)
+                await asyncio.sleep(1)
                 
                 log_foundry_debug(f"About to get run status for iteration {iterations}")
                 run = await self._http_get_run(thread_id, run["id"])
