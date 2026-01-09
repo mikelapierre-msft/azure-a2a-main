@@ -49,6 +49,7 @@ from typing import Optional, Dict, List
 from azure.ai.agents import AgentsClient
 from azure.ai.agents.models import Agent, ThreadMessage, ThreadRun, AgentThread, ToolOutput, BingGroundingTool, ListSortOrder, FilePurpose, FileSearchTool, RequiredMcpToolCall, ToolApproval
 from azure.ai.projects import AIProjectClient
+from azure.ai.projects.models import PromptAgentDefinition
 from azure.identity import DefaultAzureCredential
 import glob
 
@@ -218,26 +219,32 @@ class FoundryAssessmentAgent:
                 
             logger.info("Added file search capability")
         
-        # Use context manager and create agent with all tools
+        # Use context manager and create agent with create_version (v2 API)
         model = os.getenv("AZURE_AI_AGENT_MODEL_DEPLOYMENT_NAME", "gpt-4o")
         with project_client:
             if tool_resources:
-                self.agent = project_client.agents.create_agent(
-                    model=model,
-                    name="foundry-assessment-agent",
-                    instructions=self._get_agent_instructions(),
-                    tools=tools,
-                    tool_resources=tool_resources
+                self.agent = project_client.agents.create_version(
+                    agent_name="foundry-assessment-agent",
+                    definition=PromptAgentDefinition(
+                        model=model,
+                        instructions=self._get_agent_instructions(),
+                        tools=tools,
+                        tool_resources=tool_resources,
+                    ),
+                    description="Assessment & Estimation Specialist Agent",
                 )
             else:
-                self.agent = project_client.agents.create_agent(
-                    model=model,
-                    name="foundry-assessment-agent",
-                    instructions=self._get_agent_instructions(),
-                    tools=tools
+                self.agent = project_client.agents.create_version(
+                    agent_name="foundry-assessment-agent",
+                    definition=PromptAgentDefinition(
+                        model=model,
+                        instructions=self._get_agent_instructions(),
+                        tools=tools,
+                    ),
+                    description="Assessment & Estimation Specialist Agent",
                 )
         
-        logger.info(f"Created AI Foundry agent: {self.agent.id}")
+        logger.info(f"Created AI Foundry agent: {self.agent.id} (version: {getattr(self.agent, 'version', 'N/A')})")
         return self.agent
     
     def _get_agent_instructions(self) -> str:
