@@ -794,19 +794,11 @@ class FoundryHostAgent2:
                         "conversation": thread_id  # Link to the conversation
                     }
                 )
-            )
-            
-            # Convert SDK response to dict format for backward compatibility
-            run_data = {
-                "id": response.id,
-                "status": response.status if hasattr(response, 'status') else "completed",
-                "output": response.output if hasattr(response, 'output') else [],
-                "thread_id": thread_id,
-                "assistant_id": agent_id
-            }
-            
-            log_foundry_debug(f"Response creation successful - returning data: {run_data}")
-            return run_data
+            )            
+        
+            run = await self._http_get_run(thread_id, response.id)   
+            log_foundry_debug(f"Response creation successful - returning data: {run}")
+            return run
             
         except Exception as e:
             log_foundry_debug(f"❌ Exception in _http_create_run: {e}")
@@ -913,8 +905,7 @@ class FoundryHostAgent2:
                             "type": "agent_reference",
                             "name": agent_name,
                             "version": agent_version
-                        },
-                        "conversation": thread_id
+                        }
                     }
                 )
             )

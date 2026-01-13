@@ -93,21 +93,21 @@ class FoundryClaimsAgentExecutor(AgentExecutor):
                 logger.info("Fallback claims agent creation completed")
             return FoundryClaimsAgentExecutor._shared_foundry_agent
 
-    async def _get_or_create_thread(
-        self,
-        context_id: str,
-        agent: Optional[FoundryClaimsAgent] = None
-    ) -> str:
-        if agent is None:
-            agent = await self._get_or_create_agent()
-        # Reuse thread if it exists for this context_id
-        if context_id in self._active_threads:
-            return self._active_threads[context_id]
-        # Otherwise, create a new thread and store it
-        thread = await agent.create_thread()
-        thread_id = thread.id
-        self._active_threads[context_id] = thread_id
-        return thread_id
+    # async def _get_or_create_thread(
+    #     self,
+    #     context_id: str,
+    #     agent: Optional[FoundryClaimsAgent] = None
+    # ) -> str:
+    #     if agent is None:
+    #         agent = await self._get_or_create_agent()
+    #     # Reuse thread if it exists for this context_id
+    #     if context_id in self._active_threads:
+    #         return self._active_threads[context_id]
+    #     # Otherwise, create a new thread and store it
+    #     thread = await agent.create_thread()
+    #     thread_id = thread.id
+    #     self._active_threads[context_id] = thread_id
+    #     return thread_id
 
 
 
@@ -120,14 +120,14 @@ class FoundryClaimsAgentExecutor(AgentExecutor):
         try:
             user_message = self._convert_parts_to_text(message_parts)
             agent = await self._get_or_create_agent()
-            thread_id = await self._get_or_create_thread(context_id, agent)
+            #thread_id = await self._get_or_create_thread(context_id, agent)
             
             # Use streaming to show tool calls in real-time
             responses = []
             tools_called = []
             seen_tools = set()
             
-            async for event in agent.run_conversation_stream(thread_id, user_message):
+            async for event in agent.run_conversation_stream(user_message):
                 # Check if this is a tool call event from remote agent
                 if event.startswith("🛠️ Remote agent executing:"):
                     tool_description = event.replace("🛠️ Remote agent executing: ", "").strip()

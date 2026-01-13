@@ -49,6 +49,7 @@ from typing import Optional, Dict, List
 from azure.ai.agents import AgentsClient
 from azure.ai.agents.models import Agent, ThreadMessage, ThreadRun, AgentThread, ToolOutput, BingGroundingTool, ListSortOrder, FilePurpose, FileSearchTool, RequiredMcpToolCall, ToolApproval
 from azure.ai.projects import AIProjectClient
+from azure.ai.projects.models import PromptAgentDefinition
 from azure.identity import DefaultAzureCredential
 import glob
 
@@ -130,12 +131,15 @@ class FoundryClaimsAgent:
                 # Upload files ONCE
                 file_ids = []
                 project_client = self._get_project_client()
+                i = 50
                 for file_path in file_paths:
                     try:
                         logger.info(f"Uploading file: {os.path.basename(file_path)}")
-                        file = project_client.agents.files.upload_and_poll(
-                            file_path=file_path, 
-                            purpose=FilePurpose.AGENTS
+                        i = i + 1
+                        file = project_client.datasets.upload_file(
+                            name="claims",
+                            version=f"{i}",
+                            file_path=file_path
                         )
                         file_ids.append(file.id)
                         FoundryClaimsAgent._shared_uploaded_files.append(file.id)
@@ -149,9 +153,15 @@ class FoundryClaimsAgent:
                 
                 # Create vector store ONCE using project client
                 logger.info("Creating shared vector store with uploaded files...")
-                FoundryClaimsAgent._shared_vector_store = project_client.agents.vector_stores.create_and_poll(
-                    file_ids=file_ids, 
-                    name="shared_vectorstore"
+                agents_client = AgentsClient(
+                    endpoint=os.environ["AZURE_AI_FOUNDRY_PROJECT_ENDPOINT"],
+                    credential=DefaultAzureCredential()
+                )                
+                FoundryClaimsAgent._shared_vector_store = agents_client.vector_stores.create_and_poll()
+                #"shared_vectorstore",
+                FoundryClaimsAgent._shared_vector_store = agents_client.vector_store_file_batches.create_and_poll(
+                    vector_store_id=FoundryClaimsAgent._shared_vector_store.id,
+                    file_ids=file_ids
                 )
                 logger.info(f"Created shared vector store: {FoundryClaimsAgent._shared_vector_store.id}")
                 
@@ -222,20 +232,26 @@ class FoundryClaimsAgent:
         model = os.getenv("AZURE_AI_AGENT_MODEL_DEPLOYMENT_NAME", "gpt-4o")
         with project_client:
             if tool_resources:
-                self.agent = project_client.agents.create_agent(
-                    model=model,
-                    name="foundry-claims-agent",
-                    instructions=self._get_agent_instructions(),
-                    tools=tools,
-                    tool_resources=tool_resources
+                self.agent = project_client.agents.create_version(
+                    agent_name="foundry-claims-agent",
+                    definition=PromptAgentDefinition(
+                        model=model,
+                        instructions=self._get_agent_instructions(),
+                        tools=tools,
+                        tool_resources=tool_resources,
+                    ),
+                    description="Assessment & Estimation Specialist Agent",
                 )
             else:
-                self.agent = project_client.agents.create_agent(
-                    model=model,
-                    name="foundry-claims-agent",
-                    instructions=self._get_agent_instructions(),
-                    tools=tools
-                )
+                self.agent = project_client.agents.create_version(
+                    agent_name="foundry-claims-agent",
+                    definition=PromptAgentDefinition(
+                        model=model,
+                        instructions=self._get_agent_instructions(),
+                        tools=tools,
+                    ),
+                    description="Assessment & Estimation Specialist Agent",
+                )                
         
         logger.info(f"Created AI Foundry agent: {self.agent.id}")
         return self.agent
@@ -319,35 +335,39 @@ Remember: Your goal is to deliver precise, regulation-aware claims guidance that
             # Return thread info - we'll need to get it fresh each time
             pass
             
-        client = self._get_client()
-        thread = client.threads.create()
+        client = self._get_project_client()
+        thread = client.get_openai_client().conversations.create()
         self.threads[thread.id] = thread.id
         logger.info(f"Created thread: {thread.id}")
         return thread
     
-    async def send_message(self, thread_id: str, content: str, role: str = "user") -> ThreadMessage:
+    async def send_message(self, content: str, role: str = "user") -> ThreadMessage:
         """Send a message to the conversation thread."""
-        client = self._get_client()
-        message = client.messages.create(
-            thread_id=thread_id,
-            role=role,
-            content=content
+        client = self._get_project_client()
+        message = client.get_openai_client().conversations.create(            
+            items=[{"type": "message", "role": role, "content": content }]
         )
-        logger.info(f"Created message in thread {thread_id}: {message.id}")
-
-
-
+        logger.info(f"Created message in thread: {message.id}")
 
         return message
     
-    async def run_conversation_stream(self, thread_id: str, user_message: str):
+    async def run_conversation_stream(self, user_message: str):
         """Async generator: yields progress/tool call messages and final assistant response(s) in real time."""
         if not self.agent:
             await self.create_agent()
 
-        await self.send_message(thread_id, user_message)
-        client = self._get_client()
-        run = client.runs.create(thread_id=thread_id, agent_id=self.agent.id)
+        conversation = await self.send_message(user_message)
+        client = self._get_project_client()
+        run = client.get_openai_client().responses.create(
+            input="",
+            conversation=conversation.id, 
+            extra_body={
+                            "agent": {
+                                "type": "agent_reference",
+                                "name": self.agent.name,
+                                "version": self.agent.version
+                            }
+                       })
 
         max_iterations = 25
         iterations = 0
@@ -363,7 +383,7 @@ Remember: Your goal is to deliver precise, regulation-aware claims guidance that
             
             # Check for new tool calls in real-time (only show what we can actually detect)
             try:
-                run_steps = client.run_steps.list(thread_id, run.id)
+                run_steps = client.get_openai_client().responses.retrieve(run.id)
                 for run_step in run_steps:
                     if (hasattr(run_step, "step_details") and
                         hasattr(run_step.step_details, "type") and
@@ -382,7 +402,7 @@ Remember: Your goal is to deliver precise, regulation-aware claims guidance that
                 pass
 
             try:
-                run = client.runs.get(thread_id=thread_id, run_id=run.id)
+                run = client.get_openai_client().responses.retrieve(run.id)
             except Exception as e:
                 if "rate limit" in str(e).lower() or "429" in str(e):
                     retry_count += 1
@@ -418,7 +438,7 @@ Remember: Your goal is to deliver precise, regulation-aware claims guidance that
                             yield f"Error: Run is stuck in requires_action state - please try again"
                             return
                         # Try to get the run again to see if it has progressed
-                        run = client.runs.get(thread_id=thread_id, run_id=run.id)
+                        run = client.get_openai_client().responses.retrieve(run.id)
                 except Exception as e:
                     yield f"Error handling tool calls: {str(e)}"
                     return
@@ -432,21 +452,24 @@ Remember: Your goal is to deliver precise, regulation-aware claims guidance that
             return
 
         # After run is complete, yield the assistant's response(s) with citation formatting
-        messages = list(client.messages.list(thread_id=thread_id, order=ListSortOrder.ASCENDING))
-        logger.debug(f"Found {len(messages)} messages in thread")
-        for msg in reversed(messages):
+        resp = client.get_openai_client().responses.retrieve(run.id)
+        logger.info(f"Processing {resp}")
+        logger.info(f"Processing output {resp.output}")
+        #logger.debug(f"Found {len(messages)} messages in thread")
+        #for msg in reversed(messages):            
+        for msg in resp.output:
             logger.debug(f"Processing message: role={msg.role}, content_count={len(msg.content) if msg.content else 0}")
             if msg.role == "assistant" and msg.content:
                 for content_item in msg.content:
                     logger.debug(f"Processing content item: type={type(content_item)}")
                     if hasattr(content_item, 'text'):
-                        text_content = content_item.text.value
+                        text_content = content_item.text
                         logger.debug(f"Original text content: {text_content[:200]}...")
                         citations = []
                         # Extract citations as before
                         if hasattr(content_item.text, 'annotations') and content_item.text.annotations:
                             logger.debug(f"Found {len(content_item.text.annotations)} annotations")
-                            main_text = content_item.text.value if hasattr(content_item.text, 'value') else str(content_item.text)
+                            main_text = content_item.text if hasattr(content_item.text, 'value') else str(content_item.text)
                             for i, annotation in enumerate(content_item.text.annotations):
                                 logger.debug(f"Processing annotation {i}: {type(annotation)}")
                                 # File citations
